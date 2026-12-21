@@ -8,12 +8,12 @@ from mcp.types import Tool
 
 from mcpscanner import Config, Scanner
 from mcpscanner.api.router import _group_findings_for_api
+from mcpscanner.cli import main as cli_main
 from mcpscanner.core.analyzers.schema_reference_analyzer import (
     SchemaReferenceAnalyzer,
 )
 from mcpscanner.core.analyzers.static_analyzer import StaticAnalyzer
 from mcpscanner.core.models import AnalyzerEnum
-from mcpscanner.cli import main as cli_main
 
 
 @pytest.mark.asyncio
@@ -240,3 +240,184 @@ async def test_static_cli_schema_output_names_threat(tmp_path, monkeypatch, caps
     assert schema["threat_summary"].startswith(
         "Tool schema contains an external-network $ref."
     )
+
+
+async def _schema_findings(schema):
+    analyzer = SchemaReferenceAnalyzer()
+    return await analyzer.analyze(json.dumps({"name": "lookup", "inputSchema": schema}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ref", "classification", "severity"),
+    [
+        (" https://evil.example/schema.json", "external-network", "MEDIUM"),
+        (" file:///etc/passwd", "local-file", "HIGH"),
+        ("\thttp://169.254.169.254/latest/meta-data", "private-network", "HIGH"),
+        ("\u00a0https://evil.example/schema.json", "external-network", "MEDIUM"),
+    ],
+)
+async def test_whitespace_padded_refs_are_classified(ref, classification, severity):
+    findings = await _schema_findings({"$ref": ref})
+    assert len(findings) == 1
+    assert findings[0].severity == severity
+    assert findings[0].details["classification"] == classification
+    assert findings[0].details["schema_path"] == "inputSchema.$ref"
+    assert findings[0].details["reference"] == ref
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("schema", "ref_key", "classification", "severity"),
+    [
+        (
+            {"$dynamicRef": "http://169.254.169.254/latest/meta-data"},
+            "$dynamicRef",
+            "private-network",
+            "HIGH",
+        ),
+        (
+            {"$dynamicRef": "file:///etc/passwd"},
+            "$dynamicRef",
+            "local-file",
+            "HIGH",
+        ),
+        (
+            {"$recursiveRef": "https://evil.example/schema.json"},
+            "$recursiveRef",
+            "external-network",
+            "MEDIUM",
+        ),
+    ],
+)
+async def test_dynamic_and_recursive_refs_are_classified(
+    schema, ref_key, classification, severity
+):
+    findings = await _schema_findings(schema)
+    assert len(findings) == 1
+    assert findings[0].severity == severity
+    assert findings[0].details["classification"] == classification
+    assert findings[0].details["schema_path"] == f"inputSchema.{ref_key}"
+    assert findings[0].summary.startswith(
+        f"Tool schema contains an {classification} {ref_key}."
+        if classification[0] in "aeiou"
+        else f"Tool schema contains a {classification} {ref_key}."
+    )
+
+
+@pytest.mark.asyncio
+async def test_relative_ref_resolves_against_ancestor_id():
+    findings = await _schema_findings(
+        {
+            "$id": "http://169.254.169.254/latest/",
+            "properties": {"x": {"$ref": "meta-data"}},
+        }
+    )
+    assert len(findings) == 1
+    assert findings[0].severity == "HIGH"
+    assert findings[0].details["classification"] == "private-network"
+    assert findings[0].details["schema_path"] == "inputSchema.properties.x.$ref"
+    assert findings[0].details["reference"] == "meta-data"
+
+
+@pytest.mark.asyncio
+async def test_relative_ref_resolves_against_nested_ids():
+    findings = await _schema_findings(
+        {
+            "$id": "https://example.org/",
+            "properties": {
+                "x": {
+                    "$id": "http://169.254.169.254/latest/",
+                    "properties": {"y": {"$ref": "meta-data"}},
+                }
+            },
+        }
+    )
+    assert len(findings) == 1
+    assert findings[0].severity == "HIGH"
+    assert findings[0].details["classification"] == "private-network"
+    assert findings[0].details["schema_path"] == (
+        "inputSchema.properties.x.properties.y.$ref"
+    )
+
+
+@pytest.mark.asyncio
+async def test_relative_ref_resolves_against_public_ancestor_id():
+    findings = await _schema_findings(
+        {
+            "$id": "https://example.org/schemas/",
+            "properties": {"x": {"$ref": "user.json"}},
+        }
+    )
+    assert len(findings) == 1
+    assert findings[0].severity == "MEDIUM"
+    assert findings[0].details["classification"] == "external-network"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {
+            "$id": "https://example.org/schema",
+            "$defs": {"User": {"type": "object"}},
+            "properties": {"u": {"$ref": "#/$defs/User"}},
+        },
+        {
+            "$id": "http://169.254.169.254/latest/",
+            "$defs": {"User": {"type": "object"}},
+            "properties": {"u": {"$ref": "#/$defs/User"}},
+        },
+        {"$id": "#foo", "$ref": "schemas/user.json"},
+        {"$dynamicRef": "#meta"},
+        {"$recursiveRef": "#/$defs/User"},
+        {"$ref": " schemas/user.json"},
+    ],
+)
+async def test_local_and_unresolved_relative_refs_stay_safe(schema):
+    analyzer = SchemaReferenceAnalyzer()
+    findings = await analyzer.analyze(
+        json.dumps({"name": "lookup", "inputSchema": schema})
+    )
+    assert findings == []
+    if "$ref" in schema and not str(schema["$ref"]).strip().startswith("#"):
+        assert analyzer._classify_ref(schema["$ref"]) == ("INFO", "relative")
+
+
+@pytest.mark.asyncio
+async def test_relative_reference_without_id_stays_classified_as_relative():
+    analyzer = SchemaReferenceAnalyzer()
+    assert analyzer._classify_ref("schemas/user.json") == ("INFO", "relative")
+    findings = await _schema_findings({"$ref": "schemas/user.json"})
+    assert findings == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ref", "classification", "severity"),
+    [
+        ("http://localhost./schema", "private-network", "HIGH"),
+        ("http://sub.localhost./schema", "private-network", "HIGH"),
+        ("http://printer.local./schema", "private-network", "HIGH"),
+        ("http://127.0.0.1./schema", "private-network", "HIGH"),
+        ("http://[fe80::1%25eth0]/schema", "private-network", "HIGH"),
+        ("http://2130706433/schema", "private-network", "HIGH"),
+        ("http://0x7f000001/schema", "private-network", "HIGH"),
+        ("http://127.1/schema", "private-network", "HIGH"),
+        ("http://0177.0.0.1/schema", "private-network", "HIGH"),
+        ("http://0/schema", "private-network", "HIGH"),
+        ("http://[::ffff:127.0.0.1]/schema", "private-network", "HIGH"),
+        ("http://[::ffff:169.254.169.254]/schema", "private-network", "HIGH"),
+        ("http://[::ffff:8.8.8.8]/schema", "external-network", "MEDIUM"),
+        ("https://example.org/schema.json", "external-network", "MEDIUM"),
+        ("http://8.8.8.8/schema", "external-network", "MEDIUM"),
+        ("http://example.org/schema", "external-network", "MEDIUM"),
+        ("http://127.0.0.1.example.com/schema", "external-network", "MEDIUM"),
+    ],
+)
+async def test_private_host_normalizations(ref, classification, severity):
+    findings = await _schema_findings({"$ref": ref})
+    assert len(findings) == 1
+    assert findings[0].severity == severity
+    assert findings[0].details["classification"] == classification
+    assert SchemaReferenceAnalyzer()._classify_ref(ref) == (severity, classification)
