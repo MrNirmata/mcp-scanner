@@ -240,3 +240,199 @@ async def test_static_cli_schema_output_names_threat(tmp_path, monkeypatch, caps
     assert schema["threat_summary"].startswith(
         "Tool schema contains an external-network $ref."
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ref", "classification", "severity"),
+    [
+        ("#meta", None, None),
+        ("https://example.org/schema.json", "external-network", "MEDIUM"),
+        ("http://127.0.0.1:8080/schema", "private-network", "HIGH"),
+        ("file:///etc/passwd", "local-file", "HIGH"),
+    ],
+)
+async def test_classifies_dynamic_schema_references(ref, classification, severity):
+    analyzer = SchemaReferenceAnalyzer()
+    content = json.dumps(
+        {
+            "name": "lookup",
+            "outputSchema": {"properties": {"result": {"$dynamicRef": ref}}},
+        }
+    )
+    findings = await analyzer.analyze(content)
+    if classification is None:
+        assert findings == []
+    else:
+        assert len(findings) == 1
+        assert findings[0].severity == severity
+        assert findings[0].details["classification"] == classification
+        assert (
+            findings[0].details["schema_path"]
+            == "outputSchema.properties.result.$dynamicRef"
+        )
+        assert findings[0].details["check_id"] == "MCPS-011"
+        article = "an" if classification[0] in "aeiou" else "a"
+        assert findings[0].summary.startswith(
+            f"Tool schema contains {article} {classification} $dynamicRef."
+        )
+
+
+@pytest.mark.asyncio
+async def test_schema_scan_bounds_ref_and_dynamic_ref_findings():
+    analyzer = SchemaReferenceAnalyzer()
+    content = json.dumps(
+        {
+            "inputSchema": {
+                "anyOf": [
+                    {
+                        "$ref": "https://example.org/a",
+                        "$dynamicRef": "https://example.org/b",
+                    }
+                    for _ in range(100)
+                ]
+            }
+        }
+    )
+    assert len(await analyzer.analyze(content)) == analyzer.MAX_REFS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("schema_id", "ref", "keyword", "classification", "severity"),
+    [
+        (
+            "https://example.org/schemas/base.json",
+            "payload.json",
+            "$ref",
+            "external-network",
+            "MEDIUM",
+        ),
+        (
+            "https://example.org/schemas/base.json",
+            "payload.json",
+            "$dynamicRef",
+            "external-network",
+            "MEDIUM",
+        ),
+        (
+            "http://169.254.169.254/latest/",
+            "meta-data/",
+            "$ref",
+            "private-network",
+            "HIGH",
+        ),
+        (
+            "http://169.254.169.254/latest/",
+            "meta-data/",
+            "$dynamicRef",
+            "private-network",
+            "HIGH",
+        ),
+        ("file:///etc/", "passwd", "$ref", "local-file", "HIGH"),
+        ("file:///etc/", "passwd", "$dynamicRef", "local-file", "HIGH"),
+    ],
+)
+async def test_relative_reference_resolves_against_ancestor_id(
+    schema_id, ref, keyword, classification, severity
+):
+    analyzer = SchemaReferenceAnalyzer()
+    content = json.dumps(
+        {
+            "name": "lookup",
+            "outputSchema": {
+                "$id": schema_id,
+                "properties": {"x": {keyword: ref}},
+            },
+        }
+    )
+    findings = await analyzer.analyze(content)
+    assert len(findings) == 1
+    assert findings[0].severity == severity
+    assert findings[0].details["classification"] == classification
+    assert findings[0].details["schema_path"] == f"outputSchema.properties.x.{keyword}"
+    assert findings[0].details["reference"] == ref
+
+
+@pytest.mark.asyncio
+async def test_nested_id_does_not_leak_to_sibling_subtree():
+    analyzer = SchemaReferenceAnalyzer()
+    content = json.dumps(
+        {
+            "name": "lookup",
+            "outputSchema": {
+                "$id": "https://example.org/schemas/base.json",
+                "properties": {
+                    "nested": {
+                        "$id": "file:///etc/",
+                        "properties": {"secret": {"$ref": "passwd"}},
+                    },
+                    "sibling": {"properties": {"result": {"$ref": "payload.json"}}},
+                },
+            },
+        }
+    )
+    findings = await analyzer.analyze(content)
+    by_path = {finding.details["schema_path"]: finding for finding in findings}
+    nested = by_path["outputSchema.properties.nested.properties.secret.$ref"]
+    sibling = by_path["outputSchema.properties.sibling.properties.result.$ref"]
+    assert nested.details["classification"] == "local-file"
+    assert nested.severity == "HIGH"
+    assert sibling.details["classification"] == "external-network"
+    assert sibling.severity == "MEDIUM"
+
+
+@pytest.mark.asyncio
+async def test_fragment_reference_with_id_stays_safe():
+    analyzer = SchemaReferenceAnalyzer()
+    content = json.dumps(
+        {
+            "name": "lookup",
+            "outputSchema": {
+                "$id": "https://example.org/schemas/base.json",
+                "$defs": {"User": {"type": "object"}},
+                "properties": {"result": {"$ref": "#/$defs/User"}},
+            },
+        }
+    )
+    assert await analyzer.analyze(content) == []
+
+
+@pytest.mark.asyncio
+async def test_relative_reference_without_id_stays_safe():
+    analyzer = SchemaReferenceAnalyzer()
+    content = json.dumps(
+        {
+            "name": "lookup",
+            "outputSchema": {"properties": {"result": {"$ref": "schemas/user.json"}}},
+        }
+    )
+    assert await analyzer.analyze(content) == []
+    assert analyzer._classify_ref("schemas/user.json") == ("INFO", "relative")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "http://localhost./schema",
+        "http://sub.localhost./schema",
+        "http://printer.local./schema",
+        "http://[fe80::1%25eth0]/schema",
+        " file:///etc/passwd",
+        " http://127.0.0.1/s",
+    ],
+)
+async def test_classifies_normalized_hosts_and_padded_references(ref):
+    analyzer = SchemaReferenceAnalyzer()
+    content = json.dumps(
+        {
+            "name": "lookup",
+            "outputSchema": {"properties": {"result": {"$ref": ref}}},
+        }
+    )
+    findings = await analyzer.analyze(content)
+    assert len(findings) == 1
+    expected = "local-file" if "file:" in ref else "private-network"
+    assert findings[0].details["classification"] == expected
+    assert findings[0].severity == "HIGH"

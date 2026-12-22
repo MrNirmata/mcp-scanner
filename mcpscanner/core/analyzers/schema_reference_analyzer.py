@@ -19,7 +19,7 @@
 import ipaddress
 import json
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from .base import BaseAnalyzer, SecurityFinding
 
@@ -46,19 +46,24 @@ class SchemaReferenceAnalyzer(BaseAnalyzer):
             return []
 
         findings: List[SecurityFinding] = []
-        stack = [
-            (schema, f"{key}", 0)
+        stack: List[tuple[Any, str, int, Optional[str]]] = [
+            (schema, f"{key}", 0, None)
             for key in ("inputSchema", "outputSchema")
             if isinstance((schema := tool.get(key)), (dict, list))
         ]
         nodes = 0
         while stack and nodes < self.MAX_NODES and len(findings) < self.MAX_REFS:
-            value, path, depth = stack.pop()
+            value, path, depth, base_uri = stack.pop()
             nodes += 1
             if isinstance(value, dict):
-                ref = value.get("$ref")
-                if isinstance(ref, str):
-                    classified = self._classify_ref(ref)
+                base_uri = self._next_base_uri(base_uri, value)
+                for keyword in ("$ref", "$dynamicRef"):
+                    if len(findings) >= self.MAX_REFS:
+                        break
+                    ref = value.get(keyword)
+                    if not isinstance(ref, str):
+                        continue
+                    classified = self._classify_ref(self._effective_ref(ref, base_uri))
                     # INFO findings still make ScanResult.is_safe false.
                     # Relative and other informational references are kept
                     # classifiable, but are not security findings by themselves.
@@ -68,14 +73,17 @@ class SchemaReferenceAnalyzer(BaseAnalyzer):
                         findings.append(
                             self.create_security_finding(
                                 severity=severity,
-                                summary=f"Tool schema contains {article} {category} $ref. "
-                                "A client that resolves it may load additional content.",
+                                summary=(
+                                    f"Tool schema contains {article} {category} "
+                                    f"{keyword}. A client that resolves it may "
+                                    "load additional content."
+                                ),
                                 threat_category="Indirect Schema Reference",
                                 details={
                                     "threat_type": "INDIRECT SCHEMA REFERENCE",
                                     "check_id": "MCPS-011",
                                     "classification": category,
-                                    "schema_path": f"{path}.$ref",
+                                    "schema_path": f"{path}.{keyword}",
                                     "reference": ref[:500],
                                     "tool_name": tool.get("name", "unknown"),
                                 },
@@ -83,21 +91,59 @@ class SchemaReferenceAnalyzer(BaseAnalyzer):
                         )
                 if depth < 64:
                     stack.extend(
-                        (child, f"{path}.{key}", depth + 1)
+                        (child, f"{path}.{key}", depth + 1, base_uri)
                         for key, child in value.items()
                         if isinstance(child, (dict, list))
                     )
             elif isinstance(value, list) and depth < 64:
                 stack.extend(
-                    (child, f"{path}[{index}]", depth + 1)
+                    (child, f"{path}[{index}]", depth + 1, base_uri)
                     for index, child in enumerate(value)
                     if isinstance(child, (dict, list))
                 )
         return findings
 
     @staticmethod
+    def _next_base_uri(base_uri: Optional[str], value: Dict[str, Any]) -> Optional[str]:
+        """Apply a schema resource $id to the base URI for this subtree."""
+        schema_id = value.get("$id")
+        if not isinstance(schema_id, str):
+            return base_uri
+        schema_id = schema_id.strip()
+        if not schema_id or schema_id.startswith("#"):
+            return base_uri
+        try:
+            candidate = urljoin(base_uri, schema_id) if base_uri else schema_id
+            parsed = urlsplit(candidate)
+        except ValueError:
+            return base_uri
+        # Adopt absolute bases, and keep composing relative $id values so nested
+        # identifiers stay scoped to their own subtree.
+        if parsed.scheme or parsed.netloc:
+            return candidate
+        return candidate or base_uri
+
+    @staticmethod
+    def _effective_ref(ref: str, base_uri: Optional[str]) -> str:
+        """Resolve a relative reference against an ancestor $id when present."""
+        ref = ref.strip()
+        if ref.startswith("#") or not base_uri:
+            return ref
+        try:
+            parsed = urlsplit(ref)
+            base = urlsplit(base_uri)
+        except ValueError:
+            return ref
+        if parsed.scheme or parsed.netloc:
+            return ref
+        if not (base.scheme or base.netloc):
+            return ref
+        return urljoin(base_uri, ref)
+
+    @staticmethod
     def _classify_ref(ref: str) -> Optional[tuple[str, str]]:
         """Return severity and location class; local fragments need no finding."""
+        ref = ref.strip()
         if ref.startswith("#"):
             return None
         try:
@@ -109,14 +155,17 @@ class SchemaReferenceAnalyzer(BaseAnalyzer):
             return "HIGH", "local-file"
         if parsed.scheme in ("http", "https") or parsed.netloc:
             if host:
+                host = host.rstrip(".").lower()
+                if "%" in host:
+                    host = host.split("%", 1)[0]
                 try:
                     address = ipaddress.ip_address(host)
                 except ValueError:
                     address = None
                 if (
-                    host.lower() == "localhost"
-                    or host.lower().endswith(".localhost")
-                    or host.lower().endswith(".local")
+                    host == "localhost"
+                    or host.endswith(".localhost")
+                    or host.endswith(".local")
                     or (address is not None and not address.is_global)
                 ):
                     return "HIGH", "private-network"
